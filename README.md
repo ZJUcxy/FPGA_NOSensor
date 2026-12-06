@@ -24,6 +24,9 @@
 | [02 FPGA 实现方案](docs/02_FPGA实现方案.md) | 架构、模块划分、定点格式、时序预算、与现有 FOC 的集成、寄存器扩展、资源估算、开发计划 | 初稿 |
 | [03 验证与标定计划](docs/03_验证与标定计划.md) | 三级验证（浮点/定点/RTL）、xsim 用例、台架步骤、标定顺序、验收指标 | 初稿 |
 
+> Word 版（01+02 合并，供评审/打印）：[无感控制技术方案_Kintex7.docx](docs/无感控制技术方案_Kintex7.docx)，
+> 由 `python docs/build_docx.py` 从上述 Markdown 生成，改文档请改 Markdown。
+
 ## 3. 代码
 
 ```
