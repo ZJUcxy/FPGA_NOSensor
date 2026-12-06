@@ -1,0 +1,39 @@
+﻿== 恒速稳态（空载，死区 2us + 0.03A 噪声） ==
+   rpm  err_rms[deg]  err_max[deg]    |e|[V]   id[A]   iq[A]
+   450         19.16         58.03      22.3    2.18    1.52
+   900          8.87         23.05      41.5    1.91    3.46
+  1500          7.04          8.47      82.1    0.84    6.51
+  2000          5.12          6.17     104.9    1.09   10.98
+  3000          3.37          3.81     149.6    1.18   23.69
+
+== 死区对低速的影响（同一转速，dead_time=0 / 2us） ==
+   450 rpm: 无死区  0.02 deg -> 2us 死区 16.19 deg
+  1500 rpm: 无死区  0.01 deg -> 2us 死区  7.05 deg
+
+== 初始角误差 40 deg 收敛（1500 rpm） ==
+  err_rms=7.05 deg, err_ss=6.98 deg
+
+== 参数失配（1500 rpm, Rs x1.5 / Ls x0.7 / psi x1.1） ==
+  err_rms=5.21 deg, err_max=7.73 deg
+
+== 单参数失配敏感性（1500 rpm） ==
+case                    err_rms[deg]  err_max[deg]
+Rs +30%                         7.02          8.43
+Rs -30%                         7.08          8.52
+Ls +30%                         8.65         13.39
+Ls -30%                         5.65          9.00
+psi_f +15%                      6.05          7.23
+psi_f -15%                      8.36         10.11
+
+== 延时多估一拍（电流比电压老 40 us，3000 rpm） ==
+  err_rms=3.41 deg, err_max=3.93 deg
+
+== 升速 450 -> 2500 rpm / 1.5 s ==
+  末端 2500.0 rpm, err_rms=4.06 deg, err_max=4.74 deg, iq=16.68 A
+
+== 定点 vs 浮点（同一 v/i 序列回放，统计后半段） ==
+  max|dtheta| = 14778 LSB (Q0.32) = 1.24e-03 deg
+  max|domega| = 25712 LSB (Q1.31) = 1.20e-05 pu
+  max|d(e_d)| = 31080 LSB (Q1.31)
+
+图已保存: F:\byd\FPGA_NOSensor\model\results

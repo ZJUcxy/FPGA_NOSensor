@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Vivado / 综合产物
+*.jou
+*.log
+!model/results/run.log
+*.str
+*.pb
+.Xil/
+vivado/
+xsim.dir/
+*.wdb
+*.dcp
+*.bit
+*.runs/
+*.hw/
+*.sim/
+*.cache/
+*.gen/
+*.ip_user_files/
+
+# 编辑器
+.vscode/
+.idea/
