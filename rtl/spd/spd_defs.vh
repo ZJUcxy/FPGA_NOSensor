@@ -6,9 +6,10 @@
 //   ki = Ki_A[ A/(rad/s)/s ] / 9.5493 / I_base
 //   b0 = 1.5*p*psi_f*I_base*9.5493 / J           [ (rpm/s) / pu ]
 //   inv_b0 = 2^31 / b0
+//
+// 注意：本文件按"模块内 include"使用（localparam 是模块作用域），不要加 include
+// guard，否则同一编译单元里后续模块会因宏已定义而拿不到常量。
 // -----------------------------------------------------------------------------
-`ifndef SPD_DEFS_VH
-`define SPD_DEFS_VH
 
 // ---- PI ----
 localparam signed [31:0] SPD_KP_Q16     = 32'sd686;         // 0.01047 pu/rpm   (=2.5 A/(rad/s))
@@ -25,5 +26,3 @@ localparam signed [31:0] SPD_Z2LIM_Q16  = 32'sd985661440;   // ±1 pu 扰动限�
 // ---- 公共 ----
 localparam signed [31:0] SPD_OUTLIM_Q16 = 32'sd65536;       // ±1.0 pu 输出限幅
 localparam signed [31:0] SPD_TS_Q31     = 32'sd85899;       // 40 us
-
-`endif // SPD_DEFS_VH
