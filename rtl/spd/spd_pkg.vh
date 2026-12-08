@@ -38,6 +38,22 @@ function signed [31:0] spd_add;
     end
 endfunction
 
+// 32 - 32 饱和（33 位中间差）
+function signed [31:0] spd_sub;
+    input signed [31:0] a;
+    input signed [31:0] b;
+    reg signed [32:0] s;
+    begin
+        s = {a[31], a} - {b[31], b};
+        if (s > 33'sd2147483647)
+            spd_sub = 32'sh7fffffff;
+        else if (s < -33'sd2147483648)
+            spd_sub = 32'sh80000000;
+        else
+            spd_sub = s[31:0];
+    end
+endfunction
+
 // 对称限幅 ±lim（lim 为负按 0 处理）
 function signed [31:0] spd_clamp;
     input signed [31:0] v;

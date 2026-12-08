@@ -1,21 +1,20 @@
 速度环 256 MHz 时序验证结果（Vivado 2022.2, xc7k325tffg900-2, 周期 3.90625 ns）
 生成命令：vivado -mode batch -source scripts/synth_speed_ctrl.tcl
 
-WNS  +0.298 ns
-WHS  +0.091 ns          （Setup / Hold 均满足）
+WNS  +0.386 ns
+WHS  +0.094 ns          （Setup / Hold 均满足，违例端点 0）
 
 资源占用（speed_ctrl 顶层，PI + LADRC + 2 个乘法器）：
-  Slice LUTs       1940   （0.95 %）
-  Slice Registers  1570   （0.39 %）
+  Slice LUTs       2012   （0.99 %）
+  Slice Registers  1735   （0.43 %）
   DSP48E1             8
 
 最差路径（MET）：
-  Slack        +0.298 ns
-  Source       u_lc/ma_reg[31]/C
-  Destination  u_lc/u_mul/x1_reg/A[16]
-  Data Path    0.925 ns（logic 0.259 + route 0.666）
+  Slack        +0.386 ns
+  Source       u_lc/z2lim_r_reg[0]/C
+  Destination  u_lc/z2_reg[2]/D
+  Data Path    3.496 ns（logic 1.460 + route 2.036），12 级逻辑
 
 说明：
-  该路径不是逻辑瓶颈，而是时钟偏斜/插入延迟主导；此前 `prod <= a*b` 直接写的版本
-  WNS 为 -3.6 ns（2 片 DSP 级联的 A→PCOUT 2.88 ns），改用 4 个 16x16 + 两级
-  fabric 加法（rtl/spd/spd_mul.v）后收敛。
+  32x32 乘法拆成 4 个 16x16（rtl/spd/spd_mul.v），避免 DSP48E1 级联的 A→PCOUT
+  超周期。LADRC 的 (ue-uz) 与输出限幅必须分两拍，叠在同一拍时 WNS 约 -0.15 ns。

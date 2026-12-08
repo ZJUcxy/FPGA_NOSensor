@@ -21,7 +21,7 @@ localparam signed [31:0] SPD_WC_Q16     = 32'sd8235496;     // 2*pi*20  rad/s �
 localparam signed [31:0] SPD_WO_Q16     = 32'd41177481;     // 2*pi*100 rad/s 观测器带宽
 localparam signed [31:0] SPD_B0_Q16     = 32'sd985661440;   // 15040 (rpm/s)/pu
 localparam signed [31:0] SPD_IB0_Q31    = 32'sd142784;      // 2^31/15040
-localparam signed [31:0] SPD_Z2LIM_Q16  = 32'sd985661440;   // ±1 pu 扰动限幅
+localparam signed [31:0] SPD_Z2LIM_Q16  = 32'sd985661440;   // ±15040 rpm/s = 1*b0
 
 // ---- 公共 ----
 localparam signed [31:0] SPD_OUTLIM_Q16 = 32'sd65536;       // ±1.0 pu 输出限幅

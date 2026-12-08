@@ -1,80 +1,90 @@
 // -----------------------------------------------------------------------------
 // spd_ladrc.v : 速度环一阶线性自抗扰（LADRC + 二阶 LESO）
 //
-// 被控对象（速度环）： dω/dt = b0*u + f(t)      ω: rpm, u: 电流标幺
-//   b0   [ (rpm/s) / pu ]   由电机参数算：b0 = 1.5*p*psi_f*I_base*(60/2π)/J
-//   f(t) 总扰动（负载、摩擦、参数误差），由 ESO 的 z2 估计
+// 被控对象： dω/dt = b0*u + f(t)     ω: rpm, u: 电流标幺
+//   b0  [ (rpm/s) / pu ] = 1.5*p*ψf*I_base*(60/(2π))/J
+//   f   总扰动，由 ESO 的 z2 估计
 //
-// 离散（前向欧拉，Ts）：
+// 离散（前向欧拉）：
 //   e_obs = y - z1
-//   z1   += Ts*(z2 + b0*u + beta1*e_obs)      beta1 = 2*wo
-//   z2   += Ts*(beta2*e_obs)                  beta2 = wo^2
-//   u0    = wc*(r - z1)                       wc = 控制器带宽 [1/s]
-//   u     = (u0 - z2)/b0 = (u0 - z2)*inv_b0
+//   z1   += Ts*(z2 + b0*u + 2*wo*e_obs)
+//   z2   += Ts*(wo^2*e_obs)
+//   u     = (wc*(r - z1) - z2) * inv_b0
 //
-// 定点要点（两个坑都踩过，改前先看）：
-//   1) beta2 = wo^2 ≈ 3.9e5，Q16.16 放不下（需 19 位整数）→ 传 wo，用两次乘实现；
-//   2) wo^2*e_obs 本身也会溢出（e=1.8 rpm 时 4.7e10）→ 必须先乘 Ts 再乘第二个 wo：
-//        q = wo*e_obs;  a = q*Ts;  dz2 = a*wo
-//      每步都是 32 位量级，不会饱和。
+// 定点顺序（Q16.16 直接算 wo*e 或 wc*e 会在 |e|≳50 rpm 时饱和）：
+//   wTs = wo*Ts                         // ~0.025，Q16.16 约 1647
+//   q   = wTs*e_obs                     // = Ts*wo*e，1000 rpm 误差时约 25 rpm
+//   dz2 = q*wo
+//   dz1 = Ts*z2 + Ts*(b0*u) + 2*q
+//   ue  = (wc*inv_b0)*(r-z1)            // 先把 wc/b0 收成 pu/rpm，再乘误差
+//   uz  = z2*inv_b0
+//   u   = clamp(ue - uz)
 //
-// 时序：23 个状态（约 90 ns @256 MHz）；乘法用 spd_mul 两级流水，
-//       FSM 统一 SET -> WAIT(2 拍) -> USE；每拍最多一个 33 位饱和加/减。
+// 控制律使用本拍更新后的 z1/z2。integ_clr_i 在 start 当拍生效：
+// 状态与 e_obs、u_prev 都按 0 处理，本拍只输出 wc*r/b0。
+//
+// 时序：9 次 32x32 乘法，每次 SET -> WAIT(4) -> USE；每拍最多一个 33 位加/减。
 // -----------------------------------------------------------------------------
 `timescale 1ns / 1ps
 
 module spd_ladrc #(
-    parameter signed [31:0] TS_Q31 = 32'sd85899        // 40 us，Q1.31
+    parameter signed [31:0] TS_Q31 = 32'sd85899
 ) (
     input  wire               clk_i,
     input  wire               rst_n_i,
     input  wire               start_i,
-    input  wire signed [31:0] ref_q16_i,               // 目标转速 rpm Q16.16
-    input  wire signed [31:0] fb_q16_i,                // 反馈转速 rpm Q16.16
-    input  wire signed [31:0] u_prev_q16_i,            // 上一拍实际施加的电流 pu（ESO 输入）
-    input  wire signed [31:0] wc_q16_i,                // 控制器带宽 1/s
-    input  wire signed [31:0] wo_q16_i,                // 观测器带宽 1/s
-    input  wire signed [31:0] b0_q16_i,                // (rpm/s)/pu
-    input  wire signed [31:0] inv_b0_q31_i,            // pu/(rpm/s)，Q1.31
-    input  wire signed [31:0] z2_lim_q16_i,            // 扰动估计限幅 rpm/s
-    input  wire signed [31:0] out_lim_q16_i,           // 输出限幅 pu
-    input  wire               integ_clr_i,             // 清 ESO 状态
+    input  wire signed [31:0] ref_q16_i,
+    input  wire signed [31:0] fb_q16_i,
+    input  wire signed [31:0] u_prev_q16_i,
+    input  wire signed [31:0] wc_q16_i,
+    input  wire signed [31:0] wo_q16_i,
+    input  wire signed [31:0] b0_q16_i,
+    input  wire signed [31:0] inv_b0_q31_i,
+    input  wire signed [31:0] z2_lim_q16_i,
+    input  wire signed [31:0] out_lim_q16_i,
+    input  wire               integ_clr_i,
     output reg  signed [31:0] u_q16_o,
     output reg                done_o,
     output wire               busy_o
 );
 `include "spd_pkg.vh"
 
-    localparam [4:0] S_IDLE  = 5'd0;
-    localparam [4:0] M1_SET  = 5'd1;    // q = wo*e_obs
-    localparam [4:0] S_WAIT  = 5'd2;
-    localparam [4:0] S_Q     = 5'd3;
-    localparam [4:0] M2_SET  = 5'd4;    // a = q*Ts
-    localparam [4:0] S_AT    = 5'd5;
-    localparam [4:0] M3_SET  = 5'd6;    // dz2 = a*wo
-    localparam [4:0] S_DZ2   = 5'd7;
-    localparam [4:0] M4_SET  = 5'd8;    // b0*u_prev
-    localparam [4:0] S_TBU   = 5'd9;
-    localparam [4:0] S_SUM1  = 5'd10;   // s1a = z2 + b0u
-    localparam [4:0] S_SUM2  = 5'd11;   // s1 = s1a + 2*wo*e_obs
-    localparam [4:0] M5_SET  = 5'd12;   // s1*Ts
-    localparam [4:0] S_DZ1   = 5'd13;
-    localparam [4:0] S_Z1    = 5'd14;
-    localparam [4:0] S_Z2    = 5'd15;
-    localparam [4:0] S_C1    = 5'd16;   // ec = r - z1
-    localparam [4:0] M6_SET  = 5'd17;   // wc*ec
-    localparam [4:0] S_U0    = 5'd18;
-    localparam [4:0] S_DU    = 5'd19;   // du = u0 - z2
-    localparam [4:0] M7_SET  = 5'd20;   // du*inv_b0
-    localparam [4:0] S_USH   = 5'd21;
-    localparam [4:0] S_OUT   = 5'd22;
+    localparam [4:0] S_IDLE = 5'd0;
+    localparam [4:0] S_WAIT = 5'd1;
+    localparam [4:0] M_WOTS = 5'd2;
+    localparam [4:0] S_WOTS = 5'd3;
+    localparam [4:0] M_Q    = 5'd4;
+    localparam [4:0] S_Q    = 5'd5;
+    localparam [4:0] M_DZ2  = 5'd6;
+    localparam [4:0] S_DZ2  = 5'd7;
+    localparam [4:0] M_BU   = 5'd8;
+    localparam [4:0] S_BU   = 5'd9;
+    localparam [4:0] M_TZ   = 5'd10;
+    localparam [4:0] S_TZ   = 5'd11;
+    localparam [4:0] M_TB   = 5'd12;
+    localparam [4:0] S_TB   = 5'd13;
+    localparam [4:0] S_A1   = 5'd14;
+    localparam [4:0] S_A2   = 5'd15;
+    localparam [4:0] S_A3   = 5'd16;
+    localparam [4:0] S_Z1   = 5'd17;
+    localparam [4:0] S_Z2   = 5'd18;
+    localparam [4:0] S_EC   = 5'd19;
+    localparam [4:0] M_WCIB = 5'd20;
+    localparam [4:0] S_WCIB = 5'd21;
+    localparam [4:0] M_UE   = 5'd22;
+    localparam [4:0] S_UE   = 5'd23;
+    localparam [4:0] M_UZ   = 5'd24;
+    localparam [4:0] S_UZ   = 5'd25;
+    localparam [4:0] S_SUB  = 5'd26;
+    localparam [4:0] S_OUT  = 5'd27;
 
     reg [4:0]  st, nxt;
     reg [1:0]  wcnt;
     reg signed [31:0] z1, z2, z2n;
-    reg signed [31:0] eo, t1, a1, dz2, dz1;
-    reg signed [31:0] tbu, s1a, s1;
-    reg signed [31:0] ec, u0, du, u_sh;
+    reg signed [31:0] eo, wots, q, dz2, dz1, qq, acc;
+    reg signed [31:0] b0u, tz, tb;
+    reg signed [31:0] ec, wcib, ue, uz, u_raw;
+    reg signed [31:0] ref_r, up_r;
     reg signed [31:0] wc_r, wo_r, b0_r, ib0_r, z2lim_r, out_lim_r;
     reg signed [31:0] ma, mb;
 
@@ -89,20 +99,31 @@ module spd_ladrc #(
 
     wire signed [32:0] eo_w = {fb_q16_i[31], fb_q16_i} - {z1[31], z1};
     wire signed [31:0] eo_c = spd_sat64({{31{eo_w[32]}}, eo_w});
-    wire signed [32:0] ec_w = {ref_q16_i[31], ref_q16_i} - {z1[31], z1};
-    wire signed [31:0] ec_c = spd_sat64({{31{ec_w[32]}}, ec_w});
-    wire signed [31:0] p1   = spd_add(t1, t1);         // beta1*e_obs = 2*wo*e_obs
 
     assign busy_o = (st != S_IDLE);
+
+    task mul_go;
+        input signed [31:0] a;
+        input signed [31:0] b;
+        input [4:0]         dest;
+        begin
+            ma   <= a;
+            mb   <= b;
+            nxt  <= dest;
+            wcnt <= 2'd3;
+            st   <= S_WAIT;
+        end
+    endtask
 
     always @(posedge clk_i or negedge rst_n_i) begin
         if (!rst_n_i) begin
             st <= S_IDLE; nxt <= S_IDLE; wcnt <= 2'd0;
             z1 <= 32'sd0; z2 <= 32'sd0; z2n <= 32'sd0;
-            eo <= 32'sd0; t1 <= 32'sd0; a1 <= 32'sd0;
-            dz2 <= 32'sd0; dz1 <= 32'sd0;
-            tbu <= 32'sd0; s1a <= 32'sd0; s1 <= 32'sd0;
-            ec <= 32'sd0; u0 <= 32'sd0; du <= 32'sd0; u_sh <= 32'sd0;
+            eo <= 32'sd0; wots <= 32'sd0; q <= 32'sd0;
+            dz2 <= 32'sd0; dz1 <= 32'sd0; qq <= 32'sd0; acc <= 32'sd0;
+            b0u <= 32'sd0; tz <= 32'sd0; tb <= 32'sd0;
+            ec <= 32'sd0; wcib <= 32'sd0; ue <= 32'sd0; uz <= 32'sd0; u_raw <= 32'sd0;
+            ref_r <= 32'sd0; up_r <= 32'sd0;
             wc_r <= 32'sd0; wo_r <= 32'sd0; b0_r <= 32'sd0;
             ib0_r <= 32'sd0; z2lim_r <= 32'sd0; out_lim_r <= 32'sd0;
             ma <= 32'sd0; mb <= 32'sd0;
@@ -119,69 +140,69 @@ module spd_ladrc #(
                         ib0_r     <= inv_b0_q31_i;
                         z2lim_r   <= z2_lim_q16_i;
                         out_lim_r <= out_lim_q16_i;
-                        eo        <= eo_c;
+                        ref_r     <= ref_q16_i;
                         if (integ_clr_i) begin
-                            z1 <= 32'sd0;
-                            z2 <= 32'sd0;
+                            z1   <= 32'sd0;
+                            z2   <= 32'sd0;
+                            eo   <= 32'sd0;
+                            up_r <= 32'sd0;
+                        end else begin
+                            eo   <= eo_c;
+                            up_r <= u_prev_q16_i;
                         end
-                        st <= M1_SET;
+                        st <= M_WOTS;
                     end
-                end
-                // ---- q = wo*e_obs ----
-                M1_SET: begin
-                    ma <= eo; mb <= wo_r;
-                    nxt <= S_Q; wcnt <= 2'd3; st <= S_WAIT;
                 end
                 S_WAIT: begin
                     if (wcnt == 2'd0) st <= nxt;
                     else              wcnt <= wcnt - 2'd1;
                 end
+                // wTs = wo*Ts
+                M_WOTS: mul_go(wo_r, TS_Q31, S_WOTS);
+                S_WOTS: begin
+                    wots <= spd_sat64(prod >>> 31);
+                    st   <= M_Q;
+                end
+                // q = wTs*e_obs
+                M_Q: mul_go(wots, eo, S_Q);
                 S_Q: begin
-                    t1 <= spd_sat64(prod >>> 16);
-                    st <= M2_SET;
+                    q  <= spd_sat64(prod >>> 16);
+                    st <= M_DZ2;
                 end
-                // ---- a = q*Ts ----
-                M2_SET: begin
-                    ma <= t1; mb <= TS_Q31;
-                    nxt <= S_AT; wcnt <= 2'd3; st <= S_WAIT;
-                end
-                S_AT: begin
-                    a1 <= spd_sat64(prod >>> 31);
-                    st <= M3_SET;
-                end
-                // ---- dz2 = a*wo ----
-                M3_SET: begin
-                    ma <= a1; mb <= wo_r;
-                    nxt <= S_DZ2; wcnt <= 2'd3; st <= S_WAIT;
-                end
+                // dz2 = q*wo
+                M_DZ2: mul_go(q, wo_r, S_DZ2);
                 S_DZ2: begin
                     dz2 <= spd_sat64(prod >>> 16);
-                    st  <= M4_SET;
+                    st  <= M_BU;
                 end
-                // ---- b0*u_prev ----
-                M4_SET: begin
-                    ma <= u_prev_q16_i; mb <= b0_r;
-                    nxt <= S_TBU; wcnt <= 2'd3; st <= S_WAIT;
+                // b0*u_prev
+                M_BU: mul_go(up_r, b0_r, S_BU);
+                S_BU: begin
+                    b0u <= spd_sat64(prod >>> 16);
+                    st  <= M_TZ;
                 end
-                S_TBU: begin
-                    tbu <= spd_sat64(prod >>> 16);
-                    st  <= S_SUM1;
+                // Ts*z2
+                M_TZ: mul_go(z2, TS_Q31, S_TZ);
+                S_TZ: begin
+                    tz <= spd_sat64(prod >>> 31);
+                    st <= M_TB;
                 end
-                S_SUM1: begin
-                    s1a <= spd_add(z2, tbu);
-                    st  <= S_SUM2;
+                // Ts*(b0*u)
+                M_TB: mul_go(b0u, TS_Q31, S_TB);
+                S_TB: begin
+                    tb <= spd_sat64(prod >>> 31);
+                    st <= S_A1;
                 end
-                S_SUM2: begin
-                    s1 <= spd_add(s1a, p1);
-                    st <= M5_SET;
+                S_A1: begin
+                    qq <= spd_add(q, q);
+                    st <= S_A2;
                 end
-                // ---- dz1 = Ts*s1 ----
-                M5_SET: begin
-                    ma <= s1; mb <= TS_Q31;
-                    nxt <= S_DZ1; wcnt <= 2'd3; st <= S_WAIT;
+                S_A2: begin
+                    acc <= spd_add(tz, tb);
+                    st  <= S_A3;
                 end
-                S_DZ1: begin
-                    dz1 <= spd_sat64(prod >>> 31);
+                S_A3: begin
+                    dz1 <= spd_add(qq, acc);
                     st  <= S_Z1;
                 end
                 S_Z1: begin
@@ -191,37 +212,35 @@ module spd_ladrc #(
                 end
                 S_Z2: begin
                     z2 <= spd_clamp(z2n, z2lim_r);
-                    st <= S_C1;
+                    st <= S_EC;
                 end
-                // ---- ec = r - z1 ----
-                S_C1: begin
-                    ec <= ec_c;
-                    st <= M6_SET;
+                S_EC: begin
+                    ec <= spd_sub(ref_r, z1);
+                    st <= M_WCIB;
                 end
-                // ---- u0 = wc*ec ----
-                M6_SET: begin
-                    ma <= ec; mb <= wc_r;
-                    nxt <= S_U0; wcnt <= 2'd3; st <= S_WAIT;
+                // wc/b0 ，Q16.16 pu/rpm
+                M_WCIB: mul_go(wc_r, ib0_r, S_WCIB);
+                S_WCIB: begin
+                    wcib <= spd_sat64(prod >>> 31);
+                    st   <= M_UE;
                 end
-                S_U0: begin
-                    u0 <= spd_sat64(prod >>> 16);
-                    st <= S_DU;
+                M_UE: mul_go(wcib, ec, S_UE);
+                S_UE: begin
+                    ue <= spd_sat64(prod >>> 16);
+                    st <= M_UZ;
                 end
-                S_DU: begin
-                    du <= spd_add(u0, -z2);
-                    st <= M7_SET;
+                M_UZ: mul_go(z2, ib0_r, S_UZ);
+                S_UZ: begin
+                    uz <= spd_sat64(prod >>> 31);
+                    st <= S_SUB;
                 end
-                // ---- u = du*inv_b0 ----
-                M7_SET: begin
-                    ma <= du; mb <= ib0_r;
-                    nxt <= S_USH; wcnt <= 2'd3; st <= S_WAIT;
-                end
-                S_USH: begin
-                    u_sh <= spd_sat64(prod >>> 31);
-                    st   <= S_OUT;
+                // 减法和限幅拆开，避免 33 位减法再接比较器超出 3.906 ns
+                S_SUB: begin
+                    u_raw <= spd_sub(ue, uz);
+                    st    <= S_OUT;
                 end
                 S_OUT: begin
-                    u_q16_o <= spd_clamp(u_sh, out_lim_r);
+                    u_q16_o <= spd_clamp(u_raw, out_lim_r);
                     done_o  <= 1'b1;
                     st      <= S_IDLE;
                 end

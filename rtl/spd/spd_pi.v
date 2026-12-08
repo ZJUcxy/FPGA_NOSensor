@@ -2,12 +2,12 @@
 // spd_pi.v : 速度环 PI 调节器（输出/积分双限幅 + 条件积分抗饱和）
 //
 // 单位：速度 rpm Q16.16；输出电流 Q16.16 标幺（1.0 = I_base）
-// 时序：每个 start_i 脉冲约 13 拍（51 ns @256 MHz），25 kHz 周期内余量 >99%
+// 时序：每个 start_i 约 22 拍。25 kHz 周期 10240 拍，余量 >99%。
 //
 // 256 MHz 收敛做法：
-//   * 32x32 乘法交给 spd_mul（两级流水），FSM 用 SET -> WAIT(2 拍) -> USE 取结果；
+//   * 32x32 乘法交给 spd_mul（4 级流水），FSM 用 SET -> WAIT(4 拍) -> USE 取结果；
 //   * 每拍最多一个 33 位饱和加/减；
-//   * 输出比积分晚一拍（40 us），对 20 Hz 级速度环无影响。
+//   * integ_clr_i 在 start 当拍锁存，单周期清除脉冲不会丢。
 //
 // 抗饱和：输出限幅 + 积分限幅 + 条件积分（输出饱和且误差同向时冻结积分）
 // -----------------------------------------------------------------------------
@@ -52,6 +52,7 @@ module spd_pi #(
     reg signed [31:0] kp_r, ki_r, out_lim_r, int_lim_r;
     reg signed [31:0] ma, mb;
     reg signed [31:0] di;
+    reg               clr_r;
 
     wire signed [63:0] prod;
 
@@ -86,6 +87,7 @@ module spd_pi #(
             ma        <= 32'sd0;
             mb        <= 32'sd0;
             di        <= 32'sd0;
+            clr_r     <= 1'b0;
             u_q16_o   <= 32'sd0;
             done_o    <= 1'b0;
         end else begin
@@ -98,6 +100,7 @@ module spd_pi #(
                         out_lim_r <= out_lim_q16_i;
                         int_lim_r <= int_lim_q16_i;
                         e         <= e_c;
+                        clr_r     <= integ_clr_i;
                         st        <= S_P_SET;
                     end
                 end
@@ -139,13 +142,13 @@ module spd_pi #(
                 end
                 S_B: begin
                     integ_sum <= spd_add(integ, di);
-                    u_q16_o   <= integ_clr_i ? spd_clamp(p, out_lim_r)
+                    u_q16_o   <= clr_r ? spd_clamp(p, out_lim_r)
                                              : spd_clamp(u_sum, out_lim_r);
                     hold      <= spd_push_out(u_sum, out_lim_r, e);
                     st        <= S_C;
                 end
                 S_C: begin
-                    integ  <= integ_clr_i ? 32'sd0
+                    integ  <= clr_r ? 32'sd0
                             : spd_clamp(hold ? integ : integ_sum, int_lim_r);
                     done_o <= 1'b1;
                     st     <= S_IDLE;

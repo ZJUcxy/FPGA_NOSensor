@@ -56,7 +56,7 @@ module tb_speed_ctrl;
         .lc_wo_q16_i    (lc_wo),
         .lc_b0_q16_i    (lc_b0),
         .lc_inv_b0_q31_i(lc_ib0),
-        .lc_z2_lim_q16_i(lc_z2_lim),
+        .lc_z2_lim_q16_i(lc_z2lim),
         .out_lim_q16_i  (out_lim),
         .int_clr_i      (int_clr),
         .id_ref_q31_o   (id_ref),
@@ -98,8 +98,8 @@ module tb_speed_ctrl;
             @(negedge clk); tick = 1'b0;
             // 最多等 64 拍
             w = 0;
-            while (busy && w < 64) begin @(posedge clk); w = w + 1; end
-            if (w >= 64) begin
+            while (busy && w < 200) begin @(posedge clk); w = w + 1; end
+            if (w >= 200) begin
                 $display("[FAIL] busy timeout at t=%0t", $time);
                 errors = errors + 1;
             end
@@ -181,7 +181,8 @@ module tb_speed_ctrl;
 
         // ---------------------------------------------------------------
         // T0: PI 单拍手算
-        //   e=10 rpm -> p=6860 (Q16.16), di=13, u=6873 -> iq=225 214 464
+        //   e=10 rpm -> p=6860 (Q16.16)，积分本拍不进入输出
+        //   iq = 6860 << 15 = 224788480
         // ---------------------------------------------------------------
         $display("-- T0 PI unit step --");
         enable  = 1'b1;
@@ -192,10 +193,27 @@ module tb_speed_ctrl;
         do_tick;
         check_near(iq_ref, 32'd224788480, 32'd64, "T0 PI iq");
         check_near(id_ref, 32'sd0, 32'sd0, "T0 id=0");
+        if (cur_en !== 1'b1) begin
+            $display("[FAIL] T0 cur_en");
+            errors = errors + 1;
+        end else
+            $display("[ ok ] T0 cur_en=1");
+
+        // ---------------------------------------------------------------
+        // T0b: 负误差，检验 16x16 有符号乘法
+        // ---------------------------------------------------------------
+        $display("-- T0b PI negative error --");
+        rst_n = 1'b0; repeat (4) @(posedge clk); rst_n = 1'b1;
+        enable = 1'b1; mode = 1'b0;
+        spd_ref = 0;
+        omega   = 32'd655360;      // fb=10 rpm, e=-10
+        do_tick;
+        check_near(iq_ref, -32'sd224788480, 32'sd64, "T0b PI iq");
 
         // ---------------------------------------------------------------
         // T1: LADRC 单拍手算
-        //   eo=0 -> z 不变；u0=wc*10rpm；u=u0*inv_b0 -> 5475 -> iq=179 404 800
+        //   清状态后 e=10 rpm。wc*inv_b0 先收成 547 (Q16.16 pu/rpm)
+        //   u = 547*10 = 5470 -> iq = 5470<<15 = 179240960
         // ---------------------------------------------------------------
         $display("-- T1 LADRC unit step --");
         rst_n = 1'b0; repeat (4) @(posedge clk); rst_n = 1'b1;
@@ -208,7 +226,7 @@ module tb_speed_ctrl;
         int_clr = 1'b0;
         spd_ref = 32'd655360;       // 10 rpm
         do_tick;
-        check_near(iq_ref, 32'd179437568, 32'd65536, "T1 LADRC iq");
+        check_near(iq_ref, 32'd179240960, 32'd64, "T1 LADRC iq");
 
         // ---------------------------------------------------------------
         // T2: PI 0 -> 1000 rpm
@@ -326,12 +344,77 @@ module tb_speed_ctrl;
             cyc = 0;
             while (!done && cyc < 10240) begin @(posedge clk); cyc = cyc + 1; end
             $display("       latency = %0d clk (budget 10240)", cyc);
-            if (cyc >= 10240 || cyc > 64) begin
+            if (cyc >= 10240 || cyc > 160) begin
                 $display("[FAIL] T8 latency too long");
                 errors = errors + 1;
-            end
+            end else
+                $display("[ ok ] T8 latency %0d < 160", cyc);
             check_near(iq_ref, 32'sd2147483647, 32'sd0, "T8 iq saturated");
         end
+
+        // ---------------------------------------------------------------
+        // T9: 发波完成是宽脉冲时，每个上升沿只算一次
+        // ---------------------------------------------------------------
+        $display("-- T9 wide tick --");
+        rst_n = 1'b0; repeat (4) @(posedge clk); rst_n = 1'b1;
+        enable = 1'b1; mode = 1'b0; omega = 0; spd_fb = 0; spd_ref = RPM1000;
+        begin : wide
+            integer dones;
+            dones = 0;
+            @(negedge clk); tick = 1'b1;
+            repeat (220) begin
+                @(posedge clk);
+                #0.1;
+                if (done) dones = dones + 1;
+            end
+            tick = 1'b0;
+            $display("       dones while tick held = %0d", dones);
+            if (dones != 1) begin
+                $display("[FAIL] T9 expected 1 update, got %0d", dones);
+                errors = errors + 1;
+            end else
+                $display("[ ok ] T9 single update on wide tick");
+        end
+
+        // ---------------------------------------------------------------
+        // T10: int_clr 只与 tick 对齐一拍，积分必须被清掉
+        //   连续两拍后 u = 6873；清除拍回到纯 P 项 6860
+        // ---------------------------------------------------------------
+        $display("-- T10 clr pulse --");
+        rst_n = 1'b0; repeat (4) @(posedge clk); rst_n = 1'b1;
+        enable = 1'b1; mode = 1'b0; omega = 0; int_clr = 1'b0;
+        spd_ref = 32'd655360;
+        do_tick;
+        do_tick;
+        check_near(iq_ref, 32'd225214464, 32'd64, "T10 iq with I");
+        @(negedge clk);
+        int_clr = 1'b1;
+        tick    = 1'b1;
+        spd_fb  = omega;
+        @(negedge clk);
+        tick    = 1'b0;
+        int_clr = 1'b0;
+        begin : clrwait
+            integer w;
+            w = 0;
+            while (busy && w < 200) begin @(posedge clk); w = w + 1; end
+            @(posedge clk);
+        end
+        check_near(iq_ref, 32'd224788480, 32'd64, "T10 iq after clr");
+
+        // ---------------------------------------------------------------
+        // T11: 关闭速度环，电流给定与电流环使能同时撤销
+        // ---------------------------------------------------------------
+        $display("-- T11 disable --");
+        enable = 1'b0;
+        repeat (4) @(posedge clk);
+        check_near(iq_ref, 32'sd0, 32'sd0, "T11 iq=0");
+        check_near(id_ref, 32'sd0, 32'sd0, "T11 id=0");
+        if (cur_en !== 1'b0) begin
+            $display("[FAIL] T11 cur_en");
+            errors = errors + 1;
+        end else
+            $display("[ ok ] T11 cur_en=0");
 
         // ---------------------------------------------------------------
         $display("==== done: %0d errors ====", errors);

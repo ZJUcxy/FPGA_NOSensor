@@ -3,7 +3,8 @@
 //
 // 接口约定
 //   clk_256m_i   256 MHz（3.906 ns）
-//   tick_25k_i   电流环"发波完成"脉冲（25 kHz，单拍；与 PWM 谷点对齐）
+//   tick_25k_i   电流环"发波完成"（25 kHz）。按上升沿触发，单拍或宽脉冲都可以，
+//                每个载波周期只算一次。脉冲须已同步到 clk_256m_i。
 //   enable_i     速度环使能；为 0 时清输出、电流环使能拉低
 //   mode_i       0 = PI，1 = LADRC
 //   spd_ref/fb   rpm，Q16.16（例：1000 rpm -> 65 536 000）
@@ -58,7 +59,10 @@ module speed_ctrl #(
     reg [1:0] st;
     reg       start;
     reg       pi_ok, lc_ok;
+    reg       tick_q;
+    reg       clr_hold;           // 与本次 start 对齐的积分/ESO 清除
     reg signed [31:0] u_app;      // 上一拍实际施加的电流 pu（Q16.16），供 LADRC 的 ESO 使用
+    wire      tick_rise = tick_25k_i & ~tick_q;
     wire      pi_done, lc_done;
     wire signed [31:0] pi_u, lc_u;
 
@@ -76,7 +80,7 @@ module speed_ctrl #(
         .ki_q16_i      (ki_q16_i),
         .out_lim_q16_i (out_lim_q16_i),
         .int_lim_q16_i (int_lim_q16_i),
-        .integ_clr_i   (int_clr_i),
+        .integ_clr_i   (clr_hold),
         .u_q16_o       (pi_u),
         .done_o        (pi_done),
         .busy_o        (pi_busy)
@@ -95,7 +99,7 @@ module speed_ctrl #(
         .inv_b0_q31_i  (lc_inv_b0_q31_i),
         .z2_lim_q16_i  (lc_z2_lim_q16_i),
         .out_lim_q16_i (out_lim_q16_i),
-        .integ_clr_i   (int_clr_i),
+        .integ_clr_i   (clr_hold),
         .u_q16_o       (lc_u),
         .done_o        (lc_done),
         .busy_o        (lc_busy)
@@ -117,7 +121,10 @@ module speed_ctrl #(
             cur_en_o      <= 1'b0;
             busy_o        <= 1'b0;
             done_o        <= 1'b0;
+            tick_q        <= 1'b0;
+            clr_hold      <= 1'b0;
         end else begin
+            tick_q <= tick_25k_i;
             start  <= 1'b0;
             done_o <= 1'b0;
 
@@ -129,13 +136,15 @@ module speed_ctrl #(
                 u_app        <= 32'sd0;
                 cur_en_o     <= 1'b0;
                 busy_o       <= 1'b0;
+                clr_hold     <= 1'b0;
             end else begin
                 case (st)
                     ST_IDLE: begin
                         busy_o <= 1'b0;
-                        if (tick_25k_i) begin
-                            start  <= 1'b1;
-                            pi_ok  <= 1'b0;
+                        if (tick_rise) begin
+                            start    <= 1'b1;
+                            clr_hold <= int_clr_i;
+                            pi_ok    <= 1'b0;
                             lc_ok  <= 1'b0;
                             busy_o <= 1'b1;
                             st     <= ST_RUN;
@@ -151,6 +160,7 @@ module speed_ctrl #(
                             cur_en_o     <= 1'b1;
                             done_o       <= 1'b1;
                             busy_o       <= 1'b0;
+                            clr_hold     <= 1'b0;
                             pi_ok        <= 1'b0;
                             lc_ok        <= 1'b0;
                             st           <= ST_IDLE;
