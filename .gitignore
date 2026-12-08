@@ -11,6 +11,7 @@ __pycache__/
 *.pb
 .Xil/
 vivado/
+build/
 xsim.dir/
 *.wdb
 *.dcp

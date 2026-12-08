@@ -23,6 +23,7 @@
 | [01 无感控制技术方案](docs/01_无感控制技术方案.md) | 数学模型、可观测性、算法综述与选型、观测器/PLL 设计、延时链、起动切换、性能预测、风险与验收 | 初稿 |
 | [02 FPGA 实现方案](docs/02_FPGA实现方案.md) | 架构、模块划分、定点格式、时序预算、与现有 FOC 的集成、寄存器扩展、资源估算、开发计划 | 初稿 |
 | [03 验证与标定计划](docs/03_验证与标定计划.md) | 三级验证（浮点/定点/RTL）、xsim 用例、台架步骤、标定顺序、验收指标 | 初稿 |
+| [04 速度环设计](docs/04_速度环设计.md) | PI / LADRC 结构、定点约定、参数计算、抗饱和、仿真与 256 MHz 时序结果 | 已验证 |
 
 > Word 版（01+02 合并，供评审/打印）：[无感控制技术方案_Kintex7.docx](docs/无感控制技术方案_Kintex7.docx)，
 > 由 `python docs/build_docx.py` 从上述 Markdown 生成，改文档请改 Markdown。
@@ -36,16 +37,26 @@ model/
   results/          # 仿真日志与图
 docs/               # 方案文档
 rtl/obs/            # 观测器 RTL（本期落地目标，obs_coeff.vh 由模型生成）
+rtl/spd/            # 速度环 RTL：spd_pi / spd_ladrc / speed_ctrl + 默认参数
+sim/tb_speed_ctrl.v # 速度环自检 testbench（xsim）
+scripts/            # 仿真与 256 MHz 时序验证脚本
+constraints/        # 时序约束（spd_timing.xdc）
 ```
 
 ### 快速开始
 
 ```bash
-# 生成定点系数头文件 rtl/obs/obs_coeff.vh
+# 观测器定点系数 / 闭环验证
 python model/obs_ref.py --emit
-
-# 闭环验证（约 3 分钟，输出指标表 + results/*.png）
 python model/run_obs_sim.py
+
+# 速度环功能仿真（xsim）
+xvlog -i rtl/spd rtl/spd/spd_mul.v rtl/spd/spd_pi.v rtl/spd/spd_ladrc.v rtl/spd/speed_ctrl.v sim/tb_speed_ctrl.v
+xelab tb_speed_ctrl -s tb_sim
+xsim tb_sim -R
+
+# 速度环 256 MHz 时序（Vivado 2022.2，WNS >= 0 通过）
+vivado -mode batch -source scripts/synth_speed_ctrl.tcl
 ```
 
 ## 4. 与既有工作的关系
